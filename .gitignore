@@ -3,5 +3,6 @@
 .RData
 data/
 output/
+figures/
 R/analysis_outputs/
 *.sas7bdat
