@@ -1,4 +1,7 @@
 #!/usr/bin/env Rscript
+## Historical S3a/S3b/S6 simulation code is superseded by
+## R/simulation_agreement.R. Use --skip-simulations when running the
+## KNHANES propensity-score and multiple-imputation analyses for the revision.
 
 suppressPackageStartupMessages({
   library(haven)
@@ -29,7 +32,7 @@ script_path <- sub("^--file=", "", script_arg[[1L]])
 script_path <- normalizePath(gsub("~\\+~", " ", script_path))
 submission_dir <- dirname(script_path)
 project_dir <- dirname(submission_dir)
-output_dir <- file.path(submission_dir, "analysis_outputs")
+output_dir <- arg_value("--out", file.path(submission_dir, "analysis_outputs"))
 dir.create(output_dir, showWarnings = FALSE)
 
 data_path <- Sys.getenv(
@@ -142,18 +145,46 @@ draw_survey_sample <- function(population) {
 
 wmean <- function(x, w) sum(w * x) / sum(w)
 
+model_warning_log <- new.env(parent = emptyenv())
+model_warning_log$events <- list()
+
+fit_model <- function(formula, data, weights = NULL, label) {
+  messages <- character()
+  fit <- withCallingHandlers(
+    if (is.null(weights)) {
+      glm(formula, family = quasibinomial(), data = data,
+          control = glm.control(maxit = 100L))
+    } else {
+      data$.model_weight <- weights
+      glm(formula, family = quasibinomial(), data = data,
+          weights = .model_weight, control = glm.control(maxit = 100L))
+    },
+    warning = function(wrn) {
+      messages <<- c(messages, conditionMessage(wrn))
+      invokeRestart("muffleWarning")
+    }
+  )
+  if (!isTRUE(fit$converged) || any(!is.finite(coef(fit)))) {
+    stop(label, " model did not converge or returned non-finite coefficients.")
+  }
+  if (length(messages)) {
+    model_warning_log$events[[length(model_warning_log$events) + 1L]] <-
+      data.frame(model = label, message = messages, stringsAsFactors = FALSE)
+  }
+  fit
+}
+
 estimate_four <- function(d) {
   d$w <- d$w / mean(d$w)
   w <- d$w
   crude <- wmean(d$Y[d$A == 1], w[d$A == 1]) -
     wmean(d$Y[d$A == 0], w[d$A == 0])
-  ps_fit <- suppressWarnings(
-    glm(A ~ X1 + X2 + X3, quasibinomial(), data = d, weights = w)
-  )
+  ps_fit <- fit_model(A ~ X1 + X2 + X3, d, w, "simulation propensity score")
   ps <- predict(ps_fit, type = "response")
-  y_fit <- suppressWarnings(
-    glm(Y ~ A + X1 + X2 + X3, quasibinomial(), data = d, weights = w)
-  )
+  y_fit <- fit_model(Y ~ A + X1 + X2 + X3, d, w, "simulation outcome")
+  if (any(!is.finite(ps)) || any(ps <= 0) || any(ps >= 1)) {
+    stop("Simulation propensity score returned a probability outside (0, 1).")
+  }
   m1 <- predict(y_fit, transform(d, A = 1), type = "response")
   m0 <- predict(y_fit, transform(d, A = 0), type = "response")
   standardization <- wmean(m1 - m0, w)
@@ -287,18 +318,16 @@ fit_survey_estimators <- function(rep_weights, data, ps_weighted = TRUE) {
   d <- data[keep, , drop = FALSE]
   w <- rep_weights[keep]
   w <- w / mean(w)
-  d$analysis_weight <- w
   ps_fit <- if (ps_weighted) {
-    suppressWarnings(
-      glm(ps_formula, quasibinomial(), data = d, weights = analysis_weight)
-    )
+    fit_model(ps_formula, d, w, "KNHANES weighted propensity score")
   } else {
-    suppressWarnings(glm(ps_formula, quasibinomial(), data = d))
+    fit_model(ps_formula, d, label = "KNHANES unweighted propensity score")
   }
   ps <- predict(ps_fit, type = "response")
-  y_fit <- suppressWarnings(
-    glm(outcome_formula, quasibinomial(), data = d, weights = analysis_weight)
-  )
+  if (any(!is.finite(ps)) || any(ps <= 0) || any(ps >= 1)) {
+    stop("KNHANES propensity score returned a probability outside (0, 1).")
+  }
+  y_fit <- fit_model(outcome_formula, d, w, "KNHANES outcome")
   m1 <- predict(y_fit, transform(d, A = 1), type = "response")
   m0 <- predict(y_fit, transform(d, A = 0), type = "response")
   crude1 <- wmean(d$Y[d$A == 1], w[d$A == 1])
@@ -310,10 +339,10 @@ fit_survey_estimators <- function(rep_weights, data, ps_weighted = TRUE) {
   aipw1 <- wmean(d$A * (d$Y - m1) / ps + m1, w)
   aipw0 <- wmean((1 - d$A) * (d$Y - m0) / (1 - ps) + m0, w)
   c(
-    crude_rd = crude1 - crude0, crude_rr = crude1 / crude0,
-    standardization_rd = std1 - std0, standardization_rr = std1 / std0,
-    ipw_rd = ipw1 - ipw0, ipw_rr = ipw1 / ipw0,
-    aipw_rd = aipw1 - aipw0, aipw_rr = aipw1 / aipw0
+    crude_rd = crude1 - crude0,
+    standardization_rd = std1 - std0,
+    ipw_rd = ipw1 - ipw0,
+    aipw_rd = aipw1 - aipw0
   )
 }
 
@@ -348,8 +377,8 @@ run_knhanes_ps <- function(data) {
   unweighted$ps_model <- "unweighted"
   estimates <- rbind(weighted, unweighted)
 
-  ps_unweighted <- suppressWarnings(
-    glm(ps_formula, quasibinomial(), data = cc_data)
+  ps_unweighted <- fit_model(
+    ps_formula, cc_data, label = "KNHANES unweighted propensity score diagnostics"
   )
   ps <- predict(ps_unweighted, type = "response")
   ipw <- ifelse(cc_data$A == 1, 1 / ps, 1 / (1 - ps))
@@ -423,7 +452,13 @@ run_mice <- function(data) {
   method <- init$method
   predictor <- init$predictorMatrix
   method[] <- ""
-  method[covariates] <- "polyreg"
+  method["sex"] <- "logreg"
+  method[c("income", "educ4", "alcohol", "walk")] <- "polr"
+  method["smoke"] <- "polyreg"
+  imp_data$income <- ordered(imp_data$income, levels = levels(data$income))
+  imp_data$educ4 <- ordered(imp_data$educ4, levels = levels(data$educ4))
+  imp_data$alcohol <- ordered(imp_data$alcohol, levels = levels(data$alcohol))
+  imp_data$walk <- ordered(imp_data$walk, levels = levels(data$walk))
   predictor[, "wt_itvex"] <- 0
   predictor[, "kstrata"] <- 1
   predictor[, "log_wt"] <- 1
@@ -496,7 +531,10 @@ run_mice <- function(data) {
   }))
   write.csv(pooled, file.path(output_dir, "KNHANES_MICE_pooled.csv"), row.names = FALSE)
   write.csv(data.frame(m = m, maxit = MAXIT, design_df = design_df,
-                       eligible_n = nrow(data)),
+                       eligible_n = nrow(data),
+                       methods = paste(names(method)[method != ""], method[method != ""],
+                                       collapse = "; "),
+                       predictors = "age, age squared, exposure, outcome, other covariates, stratum, log survey weight; PSU excluded from imputation and restored for estimation"),
             file.path(output_dir, "KNHANES_MICE_run_info.csv"), row.names = FALSE)
   pooled
 }
@@ -538,6 +576,20 @@ if (RUN_SIMULATIONS) {
   }
 }
 
+warning_events <- if (length(model_warning_log$events)) {
+  do.call(rbind, model_warning_log$events)
+} else {
+  data.frame(model = character(), message = character())
+}
+warning_summary <- if (nrow(warning_events)) {
+  as.data.frame(table(warning_events$model, warning_events$message),
+                stringsAsFactors = FALSE)
+} else {
+  data.frame(Var1 = character(), Var2 = character(), Freq = integer())
+}
+names(warning_summary) <- c("model", "warning", "count")
+write.csv(warning_summary, file.path(output_dir, "model_warning_summary.csv"),
+          row.names = FALSE)
 writeLines(capture.output(sessionInfo()),
            file.path(output_dir, "sessionInfo.txt"))
 cat("All requested analyses completed. Results: ", output_dir, "\n", sep = "")

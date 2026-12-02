@@ -5,8 +5,8 @@
 suppressPackageStartupMessages({library(haven); library(survey)})
 options(survey.lonely.psu = "adjust")
 
-DATA <- Sys.getenv("KNHANES2020_SAS", "data/hn20_all.sas7bdat")   # public-use file from KDCA
-OUT  <- "output"
+DATA <- Sys.getenv("KNHANES2020_SAS", "data/hn20_all.sas7bdat")
+OUT  <- Sys.getenv("KNHANES_ANALYSIS_OUT", "output")
 dir.create(OUT, showWarnings = FALSE)
 
 d0 <- as.data.frame(read_sas(DATA))
@@ -55,22 +55,31 @@ des_full <- svydesign(ids = ~psu, strata = ~kstrata, weights = ~wt_itvex, nest =
 rep_full <- as.svrepdesign(des_full, type = "JKn")
 des <- subset(rep_full, cc)           # domain analysis keeps design-based variance
 dat <- d[d$cc, ]
+wmean <- function(x, w) sum(w * x) / sum(w)
+wsd <- function(x, w) sqrt(sum(w * (x - wmean(x, w))^2) / sum(w))
 
 ## ---- Table: weighted characteristics ----
 cat_vars <- c("agegrp", "sex", "income", "educ4", "smoke", "alcohol", "walk")
 rows <- list()
-tot_row <- function(sub, lab) {
-  data.frame(variable = "N", level = lab, n_A0 = NA, pct_A0 = NA, n_A1 = NA, pct_A1 = NA,
-             n_all = NA, pct_all = NA, p = NA)
+smd_continuous <- function(x, w, exposed) {
+  m1 <- wmean(x[exposed == 1], w[exposed == 1])
+  m0 <- wmean(x[exposed == 0], w[exposed == 0])
+  v1 <- wsd(x[exposed == 1], w[exposed == 1])^2
+  v0 <- wsd(x[exposed == 0], w[exposed == 0])^2
+  (m1 - m0) / sqrt((v1 + v0) / 2)
 }
 rows[[1]] <- data.frame(variable = "Participants (n)", level = "", n_A0 = sum(dat$A == 0), pct_A0 = NA,
-                        n_A1 = sum(dat$A == 1), pct_A1 = NA, n_all = nrow(dat), pct_all = NA, p = NA)
+                        n_A1 = sum(dat$A == 1), pct_A1 = NA, n_all = nrow(dat), pct_all = NA,
+                        max_abs_smd = NA_real_)
 for (v in cat_vars) {
   f <- as.formula(paste0("~", v))
   tab <- svyby(f, ~A, des, svymean, vartype = NULL)
   all <- svymean(f, des)
-  p <- tryCatch(svychisq(as.formula(paste0("~", v, "+A")), des)$p.value, error = function(e) NA)
   lv <- levels(dat[[v]])
+  level_smd <- vapply(lv, function(l) {
+    indicator <- as.numeric(dat[[v]] == l)
+    smd_continuous(indicator, dat$wt_itvex, dat$A)
+  }, numeric(1))
   for (l in lv) {
     nm <- paste0(v, l)
     rows[[length(rows) + 1]] <- data.frame(
@@ -78,14 +87,15 @@ for (v in cat_vars) {
       n_A0 = sum(dat[[v]] == l & dat$A == 0), pct_A0 = 100 * tab[tab$A == 0, nm],
       n_A1 = sum(dat[[v]] == l & dat$A == 1), pct_A1 = 100 * tab[tab$A == 1, nm],
       n_all = sum(dat[[v]] == l), pct_all = 100 * unname(all[nm]),
-      p = if (l == lv[1]) p else NA)
+      max_abs_smd = if (l == lv[1]) max(abs(level_smd)) else NA_real_)
   }
 }
-## age as mean (SE)
-ag <- svyby(~age, ~A, des, svymean); agall <- svymean(~age, des)
+## Age is summarized as a mean; the SMD is descriptive, not a significance test.
+ag <- svyby(~age, ~A, des, svymean)
+agall <- svymean(~age, des)
 rows[[length(rows) + 1]] <- data.frame(variable = "age_mean", level = "mean", n_A0 = NA, pct_A0 = ag$age[1],
   n_A1 = NA, pct_A1 = ag$age[2], n_all = NA, pct_all = unname(agall["age"]),
-  p = tryCatch(svyttest(age ~ A, des)$p.value, error = function(e) NA))
+  max_abs_smd = abs(smd_continuous(dat$age, dat$wt_itvex, dat$A)))
 chars <- do.call(rbind, rows)
 write.csv(chars, file.path(OUT, "table_characteristics.csv"), row.names = FALSE)
 
@@ -99,54 +109,95 @@ write.csv(data.frame(what = c("Y|A=0", "Y|A=1", "Y overall", "A overall"),
 ## ---- estimators ----
 fml_x <- paste(c("agec", "I(agec^2)", "sex", "income", "educ4", "smoke", "alcohol", "walk"), collapse = " + ")
 f_ps <- as.formula(paste("A ~", fml_x)); f_y <- as.formula(paste("Y ~ A +", fml_x))
-wmean <- function(x, w) sum(w * x) / sum(w)
 
-fit_all <- function(w, data, trunc = NULL) {
-  ok <- w > 0; dd <- data[ok, ]; dd$ww_ <- w[ok] / mean(w[ok]); ww <- dd$ww_   # rescale: estimators are scale-invariant, glm is not
-  psf <- suppressWarnings(glm(f_ps, quasibinomial, dd, weights = ww_))
+model_warning_log <- new.env(parent = emptyenv())
+model_warning_log$events <- list()
+fit_model <- function(formula, data, weights = NULL, label) {
+  messages <- character()
+  fit <- withCallingHandlers(
+    if (is.null(weights)) {
+      glm(formula, family = quasibinomial(), data = data,
+          control = glm.control(maxit = 100L))
+    } else {
+      data$.model_weight <- weights
+      glm(formula, family = quasibinomial(), data = data,
+          weights = .model_weight, control = glm.control(maxit = 100L))
+    },
+    warning = function(wrn) {
+      messages <<- c(messages, conditionMessage(wrn))
+      invokeRestart("muffleWarning")
+    }
+  )
+  if (!isTRUE(fit$converged) || any(!is.finite(coef(fit)))) {
+    stop(label, " model did not converge or returned non-finite coefficients.")
+  }
+  if (length(messages)) {
+    model_warning_log$events[[length(model_warning_log$events) + 1L]] <-
+      data.frame(model = label, message = messages, stringsAsFactors = FALSE)
+  }
+  fit
+}
+
+fit_all <- function(w, data, trunc = NULL, ps_formula = f_ps,
+                    outcome_formula = f_y) {
+  ok <- is.finite(w) & w > 0
+  if (!any(ok)) stop("No positive replicate weights are available.")
+  dd <- data[ok, , drop = FALSE]
+  ww <- w[ok] / mean(w[ok])
+  psf <- fit_model(ps_formula, dd, ww, "propensity score")
   ps <- predict(psf, type = "response")
-  yf <- suppressWarnings(glm(f_y, quasibinomial, dd, weights = ww_))
+  yf <- fit_model(outcome_formula, dd, ww, "outcome")
   m1 <- predict(yf, transform(dd, A = 1), type = "response")
   m0 <- predict(yf, transform(dd, A = 0), type = "response")
-  if (!is.null(trunc)) {   # truncate the stabilised-free IPW at the given percentiles
-    iw <- ifelse(dd$A == 1, 1 / ps, 1 / (1 - ps)); q <- quantile(iw, trunc)
-    iw <- pmin(pmax(iw, q[1]), q[2])
-    ps <- ifelse(dd$A == 1, 1 / iw, 1 - 1 / iw)       # implied P(A=a|X) for the observed arm
+  if (any(!is.finite(ps)) || any(ps <= 0) || any(ps >= 1)) {
+    stop("Propensity-score model returned a probability outside (0, 1).")
   }
-  ipw_w <- ifelse(dd$A == 1, 1 / ps, 1 / (1 - ps))
-  p1c <- wmean(dd$Y[dd$A == 1], ww[dd$A == 1]); p0c <- wmean(dd$Y[dd$A == 0], ww[dd$A == 0])
-  p1g <- wmean(m1, ww); p0g <- wmean(m0, ww)
-  p1i <- wmean(dd$Y[dd$A == 1], (ww * ipw_w)[dd$A == 1]); p0i <- wmean(dd$Y[dd$A == 0], (ww * ipw_w)[dd$A == 0])
-  mu1 <- dd$A * (dd$Y - m1) / ps + m1; mu0 <- (1 - dd$A) * (dd$Y - m0) / (1 - ps) + m0
-  p1a <- wmean(mu1, ww); p0a <- wmean(mu0, ww)
-  c(crude_rd = p1c - p0c, crude_rr = p1c / p0c, logit_or = unname(exp(coef(yf)["A"])),
-    gcomp_rd = p1g - p0g, gcomp_rr = p1g / p0g,
-    ipw_rd = p1i - p0i, ipw_rr = p1i / p0i,
-    aipw_rd = p1a - p0a, aipw_rr = p1a / p0a)
+  observed_invprob <- ifelse(dd$A == 1, 1 / ps, 1 / (1 - ps))
+  if (!is.null(trunc)) {
+    limits <- quantile(observed_invprob, trunc, names = FALSE)
+    observed_invprob <- pmin(pmax(observed_invprob, limits[1]), limits[2])
+  }
+  p1c <- wmean(dd$Y[dd$A == 1], ww[dd$A == 1])
+  p0c <- wmean(dd$Y[dd$A == 0], ww[dd$A == 0])
+  p1g <- wmean(m1, ww)
+  p0g <- wmean(m0, ww)
+  p1i <- wmean(dd$Y[dd$A == 1],
+               (ww * observed_invprob)[dd$A == 1])
+  p0i <- wmean(dd$Y[dd$A == 0],
+               (ww * observed_invprob)[dd$A == 0])
+  mu1 <- m1 + dd$A * (dd$Y - m1) * observed_invprob
+  mu0 <- m0 + (1 - dd$A) * (dd$Y - m0) * observed_invprob
+  p1a <- wmean(mu1, ww)
+  p0a <- wmean(mu0, ww)
+  c(crude_rd = p1c - p0c, standardization_rd = p1g - p0g,
+    ipw_rd = p1i - p0i, aipw_rd = p1a - p0a)
 }
 
 main <- withReplicates(des, function(w, data) fit_all(w, data), return.replicates = TRUE)
 est <- coef(main); se <- SE(main)
-## RR / OR CIs on log scale
-is_ratio <- grepl("_rr$|_or$", names(est))
-lo <- ifelse(is_ratio, exp(log(est) - 1.96 * se / est), est - 1.96 * se)
-hi <- ifelse(is_ratio, exp(log(est) + 1.96 * se / est), est + 1.96 * se)
-res <- data.frame(analysis = "Primary (untruncated)", measure = names(est), est = est, se = se, lo = lo, hi = hi)
+res <- data.frame(
+  analysis = "Primary (untruncated)", measure = names(est), est = est,
+  se = se, lo = est - 1.96 * se, hi = est + 1.96 * se
+)
 
 trn <- withReplicates(des, function(w, data) fit_all(w, data, trunc = c(0.01, 0.99)), return.replicates = TRUE)
-e2 <- coef(trn)[c("ipw_rd", "ipw_rr", "aipw_rd", "aipw_rr")]; s2 <- SE(trn)[c("ipw_rd", "ipw_rr", "aipw_rd", "aipw_rr")]
-r2 <- grepl("_rr$", names(e2))
-res <- rbind(res, data.frame(analysis = "IPW weights truncated at 1st/99th pct", measure = names(e2), est = e2, se = s2,
-  lo = ifelse(r2, exp(log(e2) - 1.96 * s2 / e2), e2 - 1.96 * s2),
-  hi = ifelse(r2, exp(log(e2) + 1.96 * s2 / e2), e2 + 1.96 * s2)))
+e2 <- coef(trn)[c("ipw_rd", "aipw_rd")]
+s2 <- SE(trn)[c("ipw_rd", "aipw_rd")]
+res <- rbind(res, data.frame(
+  analysis = "Observed-arm inverse weights winsorized at 1st/99th pct",
+  measure = names(e2), est = e2, se = s2,
+  lo = e2 - 1.96 * s2, hi = e2 + 1.96 * s2
+))
 write.csv(res, file.path(OUT, "estimates.csv"), row.names = FALSE, fileEncoding = "UTF-8")
 
 ## ---- balance / overlap / weights ----
 w0 <- dat$wt_itvex
-psf <- glm(f_ps, quasibinomial, transform(dat, w0_ = w0 / mean(w0)), weights = w0_); ps <- predict(psf, type = "response")
+diagnostic_data <- transform(dat, w0_ = w0 / mean(w0))
+psf <- fit_model(f_ps, diagnostic_data, diagnostic_data$w0_,
+                 "propensity score diagnostics")
+ps <- predict(psf, type = "response")
 ipw <- ifelse(dat$A == 1, 1 / ps, 1 / (1 - ps)); wc <- w0 * ipw
 X <- model.matrix(as.formula(paste("~", fml_x)), dat)[, -1, drop = FALSE]
-wsd <- function(x, w) sqrt(sum(w * (x - wmean(x, w))^2) / sum(w))
 smd <- function(x, w) {
   m1 <- wmean(x[dat$A == 1], w[dat$A == 1]); m0 <- wmean(x[dat$A == 0], w[dat$A == 0])
   s <- sqrt((wsd(x[dat$A == 1], w[dat$A == 1])^2 + wsd(x[dat$A == 0], w[dat$A == 0])^2) / 2)
@@ -155,20 +206,50 @@ smd <- function(x, w) {
 bal <- data.frame(covariate = colnames(X),
   smd_survey_weighted = apply(X, 2, smd, w = w0),
   smd_after_ipw = apply(X, 2, smd, w = wc))
-write.csv(bal, file.path(OUT, "balance.csv"), row.names = FALSE)
 ess <- function(w) sum(w)^2 / sum(w^2)
+ipw_limits <- quantile(ipw, c(0.01, 0.99), names = FALSE)
+ipw_truncated <- pmin(pmax(ipw, ipw_limits[1]), ipw_limits[2])
+combined_truncated <- w0 * ipw_truncated
+bal$smd_after_ipw_truncated <- apply(X, 2, smd, w = combined_truncated)
+write.csv(bal, file.path(OUT, "balance.csv"), row.names = FALSE)
 wd <- data.frame(
-  what = c("Survey weight", "IPW (unstabilized)", "Combined weight (survey x IPW)"),
-  min = c(min(w0), min(ipw), min(wc)), p1 = c(quantile(w0, .01), quantile(ipw, .01), quantile(wc, .01)),
-  median = c(median(w0), median(ipw), median(wc)), p99 = c(quantile(w0, .99), quantile(ipw, .99), quantile(wc, .99)),
-  max = c(max(w0), max(ipw), max(wc)), ess = c(ess(w0), ess(ipw), ess(wc)),
-  ess_by_A1 = c(ess(w0[dat$A == 1]), ess((ipw)[dat$A == 1]), ess(wc[dat$A == 1])),
-  ess_by_A0 = c(ess(w0[dat$A == 0]), ess((ipw)[dat$A == 0]), ess(wc[dat$A == 0])))
+  what = c("Survey weight", "IPW (unstabilized)", "Combined weight (survey x IPW)",
+           "Combined weight (IPW truncated at 1st/99th pct)"),
+  min = c(min(w0), min(ipw), min(wc), min(combined_truncated)),
+  p1 = c(quantile(w0, .01), quantile(ipw, .01), quantile(wc, .01),
+         quantile(combined_truncated, .01)),
+  median = c(median(w0), median(ipw), median(wc), median(combined_truncated)),
+  p99 = c(quantile(w0, .99), quantile(ipw, .99), quantile(wc, .99),
+          quantile(combined_truncated, .99)),
+  max = c(max(w0), max(ipw), max(wc), max(combined_truncated)),
+  ess = c(ess(w0), ess(ipw), ess(wc), ess(combined_truncated)),
+  ess_by_A1 = c(ess(w0[dat$A == 1]), ess(ipw[dat$A == 1]),
+                ess(wc[dat$A == 1]), ess(combined_truncated[dat$A == 1])),
+  ess_by_A0 = c(ess(w0[dat$A == 0]), ess(ipw[dat$A == 0]),
+                ess(wc[dat$A == 0]), ess(combined_truncated[dat$A == 0]))
+)
 write.csv(wd, file.path(OUT, "weight_diagnostics.csv"), row.names = FALSE)
+write.csv(data.frame(lower = ipw_limits[1], upper = ipw_limits[2],
+                     quantiles = "1st and 99th percentiles of observed-arm IPW weights"),
+          file.path(OUT, "truncation_diagnostics.csv"), row.names = FALSE)
 ps_sum <- data.frame(group = c("A=0", "A=1"),
   min = tapply(ps, dat$A, min), p5 = tapply(ps, dat$A, quantile, .05), median = tapply(ps, dat$A, median),
   p95 = tapply(ps, dat$A, quantile, .95), max = tapply(ps, dat$A, max))
 write.csv(ps_sum, file.path(OUT, "ps_overlap.csv"), row.names = FALSE)
 cat("max |SMD| before:", round(max(abs(bal$smd_survey_weighted)), 3), " after IPW:", round(max(abs(bal$smd_after_ipw)), 3), "\n")
 print(res, digits = 4); print(flow); print(prev)
+warning_events <- if (length(model_warning_log$events)) {
+  do.call(rbind, model_warning_log$events)
+} else {
+  data.frame(model = character(), message = character())
+}
+warning_summary <- if (nrow(warning_events)) {
+  as.data.frame(table(warning_events$model, warning_events$message),
+                stringsAsFactors = FALSE)
+} else {
+  data.frame(Var1 = character(), Var2 = character(), Freq = integer())
+}
+names(warning_summary) <- c("model", "warning", "count")
+write.csv(warning_summary, file.path(OUT, "model_warning_summary.csv"),
+          row.names = FALSE)
 writeLines(capture.output(sessionInfo()), file.path(OUT, "sessionInfo.txt"))

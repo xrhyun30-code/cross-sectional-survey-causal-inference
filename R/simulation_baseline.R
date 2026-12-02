@@ -1,3 +1,5 @@
+## Historical baseline simulation; superseded by R/simulation_agreement.R.
+## Do not use this script to reproduce results in the revised manuscript.
 ## Monte Carlo simulation: survey-weighted crude, G-computation, IPW, AIPW
 ## Estimand: population marginal risk difference (RD) for binary exposure A, binary outcome Y.
 ## Truth = finite-population mean(p1 - p0) from the structural outcome model.
